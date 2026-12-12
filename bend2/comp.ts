@@ -471,10 +471,12 @@ function term_eta(t: HTerm, T: HTerm, n: number): HTerm {
     term_eta(Bend.App(t, y), ty_all(T).B(y), n - 1)), T);
 }
 
-function call_eta(t: HTerm): HTerm | null {
-  const m = term_spine(t);
-  const f = m.t.$ === "Ref" && fun_of(m.t.k);
-  return !f || m.args.length >= f.live.length
+function call_eta(t: HTerm, m: Spine): HTerm | null {
+  if (m.t.$ !== "Ref") {
+    return m.k === null ? m.h : null;
+  }
+  const f = fun_of(m.t.k);
+  return m.args.length >= f.live.length
     ? null : term_eta(t, tele_fill(m.tld!.T, m.all), f.n - m.all.length);
 }
 
@@ -529,9 +531,8 @@ function fun_live(x: HTerm, ty: HTerm | null): boolean {
   return mat_head(x) || x.$ === "Lam" && ty_all(ty).q.$ !== "None";
 }
 
-function flat_call(t: HTerm): boolean {
-  const ck = term_spine(t);
-  return ck.k !== null && !ck.b && flat_of(ck.k);
+function cut_call({ k, b }: Spine): boolean {
+  return k !== null && (b || !flat_of(k));
 }
 
 // Dom
@@ -1095,6 +1096,11 @@ function loop_of(k: Name): Name[] {
   return memo(FL.loops, k, () => (visit(k), FL.loops.get(k)!));
 }
 
+// Inline Base's String.eq.go: its only call becomes a tail self-call.
+function eq_step(d: Name, k: Name) {
+  return d === "String.eq" && k === "String.eq.go" && tld_of(d).b;
+}
+
 function flat_of(k: Name): boolean {
   return memo(FL.flats, k, () => {
     const deps = FL.srcs.get(k);
@@ -1241,12 +1247,11 @@ function file_book(roots: Name[]): void {
           FL.sites.set(s.k, (FL.sites.get(s.k) ?? 0) + 1);
         }
       }
-      const ck = term_spine(s);
-      if (ck.k !== null && ck.k !== d) {
-        deps.add(ck.k);
+      const { k, b } = term_spine(s);
+      if (k !== null && k !== d && !(tail && eq_step(d, k))) {
+        deps.add(k);
       }
-      flat &&= !((s.$ === "Let" && s.k.length >= 2)
-        || (ck.k !== null && (ck.b || (ck.k === d && !tail))));
+      flat &&= !(s.$ === "Let" && s.k.length >= 2 || b || k === d && !tail);
       return false;
     });
     FL.srcs.set(d, flat ? deps : null);
@@ -1869,7 +1874,7 @@ function main_pure(book: Bend.Book, whole = false): Bend.Book {
 function anf(t: HTerm, ty: HTerm | null = null): HTerm {
   const binds: [Of<"Var">, HTerm][] = [];
   const cut = (r: HTerm, T: HTerm | null) => {
-    if (term_spine(r).k === null || flat_call(r)) {
+    if (!cut_call(term_spine(r))) {
       return r;
     }
     const p = probe("h");
@@ -2303,11 +2308,10 @@ function emit_expr(sc: Scope, tm: HTerm, ty0: HTerm | null,
         return emit_expr(sc, got, ty, at);
       }
       const m = term_spine(x);
-      if (flat_call(x)) {
+      if (m.k !== null && !cut_call(m)) {
         return emit_spin(sc, m);
       }
-      const y = call_eta(x)
-        ?? (m.t.$ !== "Ref" && m.args.length === 0 ? m.h : null);
+      const y = call_eta(x, m);
       if (y !== null) {
         return emit_expr(sc, y, ty, at);
       }
@@ -2389,8 +2393,7 @@ function emit_body(sc: Scope, tm: HTerm, ty0: HTerm | null, args: Val[],
       return emit_match(sc, x, ty, args, dst);
     }
     case "Let": {
-      if (x.k.length >= 2
-        || (term_spine(x.v[0]).k !== null && !flat_call(x.v[0]))) {
+      if (x.k.length >= 2 || cut_call(term_spine(x.v[0]))) {
         return emit_fork(sc, x);
       }
       const o = term_open(x);
@@ -2404,16 +2407,20 @@ function emit_body(sc: Scope, tm: HTerm, ty0: HTerm | null, args: Val[],
       }
       sc = { ...sc, rest: [] };
       const ck = term_spine(x);
-      if (ck.k === null) {
+      const { k, b, tld } = ck;
+      if (k === null) {
         return emit_put(sc, dst, emit_expr(sc, x, ty, dst?.lay ?? sc.seg.ret));
       }
-      const { h, ret } = fun_of(ck.k);
-      const once = FL.sites.get(ck.k) === 1 && !ck.b && !def_foreign(ck.tld)
-        && (ret !== BOX || sc.seg.ret === BOX);
-      if (sc.seg.def !== ck.k && (flat_call(x) || (dst === null && once))) {
-        return flat_of(ck.k) ? emit_put(sc, dst, emit_spin(sc, ck))
-          : emit_body({ ...sc, def: ck.k }, h!, ck.tld!.T,
-            emit_args(sc, ck, true), dst);
+      const { h, ret } = fun_of(k);
+      if (sc.seg.def !== k && !b) {
+        const flat = flat_of(k);
+        if (flat || dst === null && FL.sites.get(k) === 1 && !def_foreign(tld)
+          && (ret !== BOX || sc.seg.ret === BOX)) {
+          return flat && !eq_step(sc.seg.def, k)
+            ? emit_put(sc, dst, emit_spin(sc, ck))
+            : emit_body({ ...sc, def: k }, h!, tld!.T,
+              emit_args(sc, ck, true), dst);
+        }
       }
       if (!lay_eq(sc.seg.ret, ret)
         && (sc.seg.ret.arms !== null || ret.arms !== null)) {
@@ -2422,7 +2429,7 @@ function emit_body(sc: Scope, tm: HTerm, ty0: HTerm | null, args: Val[],
       }
       const cargs = emit_args(sc, ck, true).flatMap((v) => v.ws);
       spare_flush(sc);
-      emit_jump(sc, cargs, ck.k, ck.b);
+      emit_jump(sc, cargs, k, b);
     }
   }
 }
@@ -2907,11 +2914,12 @@ function js_expr(sc: Scope, tm: HTerm, ty0: HTerm | null = null): string {
       if (m.k !== null) {
         return js_call(sc, m.k, m.xs);
       }
-      const y = call_eta(x) ?? (m.t.$ !== "Ref" ? m.h : null);
+      const y = call_eta(x, m);
       if (y !== null) {
         return js_expr(sc, y, ty);
       }
-      return js_call(sc, m.t.k, intr_of(m.t.k)?.C === null ? [...m.args,
+      const k = (m.t as Of<"Ref">).k;
+      return js_call(sc, k, intr_of(k)?.C === null ? [...m.args,
         Bend.Lit("U32", lay_arr(lay_el(m.all[0])).lgs)] : m.args);
     }
     case "Ctr": {
