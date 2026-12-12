@@ -82,9 +82,6 @@ type Intr = { C?: string | string[] | null; JS?: string };
 
 type Dom = [Bend.Quant, Name, HTerm];
 
-type Unit = { name: string; segs: Seg[]; n: number; lent: Set<string>;
-  lends: [string, string][]; clos: Set<string>; emit: () => void };
-
 type Fun = { n: number; h: HTerm | null; live: Dom[]; lays: Lay[]; ret: Lay };
 
 // Constants
@@ -362,23 +359,16 @@ function probe(k: Name): Of<"Var"> {
   return p;
 }
 
-function term_same(a: HTerm, b: HTerm, d = 1 << 29): boolean {
-  const x = Bend.term_strip(a);
-  const y = Bend.term_strip(b) as any;
-  const key = (t: HTerm) => JSON.stringify(Bend.term_lower(t, d), (k, v) =>
-    k === "s" ? undefined : v?.$ === "Ann" ? Bend.term_strip(v) : v);
-  if (x === y || x.$ !== y.$) {
-    return x === y;
+function term_same(a: HTerm, b: HTerm): boolean {
+  const x = Bend.term_strip(a), y = Bend.term_strip(b);
+  if (x === y || x.$ !== y.$) return x === y;
+  if (x.$ === "Ctr" && y.$ === "Ctr") {
+    return x.k === y.k && x.x.length === y.x.length
+      && x.x.every((t, i) => term_same(t, y.x[i]));
   }
-  if (x.$ === "Lam") {
-    const v: HTerm = Bend.Var(x.k, d);
-    return x.k === y.k && x.q?.$ === y.q?.$ && term_same(x.f(v), y.f(v), d + 1);
-  }
-  return x.$ === "App" ? term_same(x.f, y.f, d) && term_same(x.x, y.x, d)
-    : x.$ === "Ctr" ? x.k === y.k && x.x.length === y.x.length
-      && x.x.every((t, i) => term_same(t, y.x[i], d))
-    : x.$ === "Mat" ? x.k === y.k && term_same(x.h, y.h, d)
-      && term_same(x.m, y.m, d) : key(x) === key(y);
+  const key = (t: HTerm) => JSON.stringify(Bend.term_lower(t, 1 << 29),
+    (k, v) => k === "s" ? undefined : v?.$ === "Ann" ? Bend.term_strip(v) : v);
+  return key(x) === key(y);
 }
 
 function probe_of(t: HTerm): Of<"Var"> {
@@ -471,11 +461,11 @@ function term_eta(t: HTerm, T: HTerm, n: number): HTerm {
     term_eta(Bend.App(t, y), ty_all(T).B(y), n - 1)), T);
 }
 
-function call_eta(t: HTerm): HTerm | null {
-  const m = term_spine(t);
-  const f = m.t.$ === "Ref" && fun_of(m.t.k);
-  return !f || m.args.length >= f.live.length
-    ? null : term_eta(t, tele_fill(m.tld!.T, m.all), f.n - m.all.length);
+function call_eta(t: HTerm, m: Spine): HTerm | null {
+  if (m.t.$ !== "Ref") return m.h;
+  const f = fun_of(m.t.k);
+  return m.args.length >= f.live.length ? null
+    : term_eta(t, tele_fill(m.tld!.T, m.all), f.n - m.all.length);
 }
 
 function term_kids(t: HTerm): HTerm[] {
@@ -717,7 +707,7 @@ function lay_el(A: HTerm | null): Lay {
   const t = ty_wnf(A);
   if (t?.$ !== "ADT") {
     return ty_tag(t, "All Eql Typ Qnt") ? BOX
-      : die("an open Array element type in " + Bend.name_key(FL.unit!.name));
+      : die("an open Array element type in " + Bend.name_key(FL.unit));
   }
   const tld = tld_of(t.k);
   return lay_of(tld?.$ === "ADT" && tld.c[0] ? tele_unbind(tld.c[0].T).ret : A);
@@ -1032,11 +1022,14 @@ function fun_of(k: Name): Fun {
   });
 }
 
-function brw_of(k: Name): boolean[] {
+function brw_of(k: Name) {
   const { live, lays } = fun_of(k);
   const done = done_live(tld_of(k));
-  return lays.map((l, i) => done && l.ks.includes("box")
-    && ty_adt(live[i][2])?.k !== "Array" && !fact("own", arg_key(k, i)));
+  return lays.map((l, i) => {
+    const at = arg_key(k, i);
+    return done && l.ks.includes("box") && !fact("own", at)
+      && ty_adt(live[i][2])?.k !== "Array" ? at : null;
+  });
 }
 
 function def_raise(t: HTerm, left: number): number {
@@ -1162,8 +1155,12 @@ function file_new(book: Bend.Book, js: boolean) {
     facts: new Set<string>(),
     heat: new Set<string>(),
     when: new Map<string, (() => void)[]>(),
-    units: new Map<string, Unit>(),
-    unit: null as Unit | null,
+    spins: new Set<Name>(),
+    unit: "",
+    segs: [] as Seg[],
+    clos: new Set<string>(),
+    lent: new Set<string>(),
+    lends: [] as string[][],
     tabs: new Map<string, number>(),
     lits: new Map<string, number>(),
     consts: new Map<Lay, Map<HTerm, Val>>(),
@@ -1185,14 +1182,16 @@ function file_new(book: Bend.Book, js: boolean) {
 }
 
 // A scope is where the emitter writes (an arm, closure or fork copies it).
-function scope_new(): Scope {
+function scope_new(def: Name): Scope {
+  FL.folds.clear();
+  FL.unit = def;
   return {
     seg: seg_new("", BOX, []),
     fresh: new Map(),
     spares: [],
     uses: new Map(),
     rest: [],
-    def: "",
+    def,
     fuel: { n: FOLD_FUEL },
   };
 }
@@ -1399,13 +1398,13 @@ function seg_ref(sc: Scope, fid: string): string {
 }
 
 function seg_clo(sc: Scope, fid: string, words: string[]): string {
-  FL.unit!.clos.add(fid);
+  FL.clos.add(fid);
   return `term_clo(${seg_ref(sc, fid)}, ${words.length === 0 ? 0 : node_fill(
     sc, "nd", `heap_alloc(e, ${cls_fit(words.length)})`, words)})`;
 }
 
 function seg_name(stem: string): string {
-  return FL.unit!.name + "$" + stem + FL.unit!.n++;
+  return FL.unit + "$" + stem + FL.segs.length;
 }
 
 function seg_open(sc: Scope, name: string, ret: Lay, frame: Seg["frame"],
@@ -1413,7 +1412,7 @@ function seg_open(sc: Scope, name: string, ret: Lay, frame: Seg["frame"],
   const vals = live.map(([, b]) => val_new(b.val.ws.map((w) =>
     name_local(sc, FL.locals.get(w)!)), b.val.lay, b.val.rs));
   const seg = seg_new(name, ret, [...vals, res], frame);
-  FL.unit!.segs.push(seg);
+  FL.segs.push(seg);
   sc = { ...sc, seg, spares: [], uses: new Map() };
   live.forEach(([p, b], i) => bind_uses(sc, p, vals[i], rest, b.A));
   return sc;
@@ -1484,7 +1483,7 @@ function val_hold(sc: Scope, v: Val, k: string): Val {
 function val_own(v: Val, at: string | null = null, held = false): string[] {
   v.rs.forEach((r, j) => {
     if (r !== null && at !== null) {
-      FL.unit!.lends.push([at, r]);
+      FL.lends.push([r, at]);
     } else if (r !== null || (at !== null && !held && v.lay.ks[j] === "box")) {
       fact_add("own", r ?? at!);
     }
@@ -1694,24 +1693,6 @@ function memo<K, V>(m: { get(k: K): V | undefined; set(k: K, v: V): void },
     m.set(k, v = f(k));
   }
   return v;
-}
-
-// Unit
-// ====
-
-function unit_new(name: string, emit: () => void): Unit {
-  // unit_emit fills the rest
-  const u = { name, emit } as Unit;
-  FL.units.set(name, u);
-  return u;
-}
-
-function unit_emit(u: Unit): void {
-  FL.folds.clear();
-  FL.unit = Object.assign(u, { segs: [], n: 0, lent: new Set(), lends: [],
-    clos: new Set() });
-  u.emit();
-  FL.unit = null;
 }
 
 // Show
@@ -2006,42 +1987,85 @@ function emit_jump(sc: Scope, args: string[], k: Name, bang = false): void {
     `WL_AGAIN(${sc.seg.fid});`);
 }
 
-function emit_args(sc: Scope, ck: Spine, jump = false, fork = false): Val[] {
+// A projection through flat records borrows like its root variable. Only
+// follow binders and single-arm matches, never a computation or a branch.
+function view(sc: Scope, x: HTerm): [Of<"Var">, Val] | null {
+  if (x.$ === "Var") {
+    const p = probe_of(x);
+    return [p, sc.uses.get(p)!.val];
+  }
+  const m = term_spine(x);
+  if (m.xs.length !== 1 || !flat_call(x) || m.tld?.$ !== "Def") return null;
+  const src = view(sc, term_strip(m.xs[0]));
+  if (!src) return null;
+  const args = m.live.map((on) => on ? src[1] : undefined).reverse();
+  const env: (Val | undefined)[] = [];
+  let t = Bend.term_strip(m.tld.e!);
+  while (args.length) {
+    const v = args.pop();
+    if (t.$ === "Lam") {
+      env[t.i] = v;
+      t = Bend.term_strip(t.f);
+    } else if (t.$ === "Mat" && v?.lay.arms?.[t.k]
+      && Object.keys(v.lay.arms).length === 1) {
+      const fs = val_arm(v);
+      let i = 0;
+      args.push(...ctr_tail(FL.book.ctrs[t.k]).map((d) =>
+        dom_live(d) ? fs[i++] : undefined).reverse());
+      t = Bend.term_strip(t.h);
+    } else {
+      return null;
+    }
+  }
+  const out = t.$ === "Var" && env[t.i];
+  return out ? [src[0], out] : null;
+}
+
+function emit_args(sc: Scope, ck: Spine, jump = false, fork = false,
+  reads?: Of<"Var">[]): Val[] {
   const k = ck.k!;
   const lays = fun_of(k).lays;
   const brw = brw_of(k);
   ck.all.forEach((a, q) =>
     fact("arg", arg_key(k, q)) && facts_hot(sc.def, a, true));
   const xs = ck.xs.map(term_strip);
+  const fields = xs.map((x, i) => {
+    const r = brw[i] && x.$ === "App" && view(sc, x);
+    if (r && lay_eq(r[1].lay, lays[i])) {
+      xs[i] = r[0];
+      return r[1];
+    }
+  });
   const vars = xs.filter((x) => x.$ === "Var");
   const vs = ck.xs.map((a, i) => xs[i].$ === "Var" ? null
     : emit_expr({ ...sc, rest: [...xs.slice(i + 1).filter((x) =>
       x.$ !== "Var"), ...vars, ...sc.rest] }, a, null, lays[i]));
   xs.forEach((x, i) => vs[i] ??= brw[i] ? null : bind_pop(sc, x, lays[i]));
   return xs.map((x, i) => {
-    const at = arg_key(k, i);
+    const at = brw[i];
     let b = vs[i];
     if (b === null) {
       const p = probe_of(x);
+      reads?.push(p);
       const bd = sc.uses.get(p)!;
-      const twin = vars.filter((y) => probe_of(y) === p).length > 1;
+      const twin = vars.filter((y) => y.i === p.i).length > 1;
       const dead = rest_use(sc.rest, p) === 0;
       if (!dead || (!jump && twin)) {
-        FL.unit!.lent.add(at);
+        FL.lent.add(at!);
       } else {
         val_own(bd.val, at, !jump);
       }
-      if (dead && !twin && val_owned(bd.val).length === 0) {
+      if (dead && !twin && !val_owned(bd.val).length) {
         sc.uses.delete(p);
       } else if (!fork) {
         bind_set(sc, p, bd, Math.max(bd.n - 1, 1));
       }
-      b = bd.val;
+      b = fields[i] ?? bd.val;
     }
     const v = val_to(sc, b, lays[i]);
-    if (!brw[i]) {
+    if (!at) {
       val_own(v);
-    } else if (!(vs[i] === null && v === b) && !ctr_packed(x)) {
+    } else if ((vs[i] || v !== b) && !ctr_packed(x)) {
       val_own(v, at);
     }
     return v;
@@ -2069,8 +2093,10 @@ function emit_put(sc: Scope, dst: Val | null, v: Val): void {
 function emit_spin(sc: Scope, ck: Spine): Val {
   const k = ck.k!;
   const { lays, ret } = fun_of(k);
-  const ws = emit_args(sc, ck).flatMap((v) => v.ws);
-  const name = emit_native(sc, k);
+  const reads: Of<"Var">[] = [];
+  const ws = emit_args(sc, ck, false, false, reads).flatMap((v) => v.ws);
+  FL.spins.add(k);
+  const name = seg_ref(sc, name_id("spin_", k));
   const o = name_local(sc, "o");
   const out = val_new(ret.ks.map((kd, j) =>
     `${kd === "w32" ? "(u32)" : ""}${o}[${j}]`), ret);
@@ -2081,41 +2107,39 @@ function emit_spin(sc: Scope, ck: Spine): Val {
     : [w = emit_alias(sc, w, "a"), arr_loc(sc, w)]);
   block(sc, `if (${name}(${["e", o, ...xs].join(", ")}) == 0) {`, () =>
     file_push(sc, "return 0;"));
-  bind_dead(sc, sc.rest,
-    ck.xs.map(term_strip).filter((x) => x.$ === "Var").map(probe_of));
+  bind_dead(sc, sc.rest, reads);
   return out;
 }
 
 // A foreign def's last parameter, past its live ones, is its continuation k.
-function emit_open(k: Name): [Scope, Val[]] {
-  const sc = scope_new();
-  const { live, lays, ret } = fun_of(k);
+function emit_def(k: Name, native: boolean): void {
+  const sc = scope_new(k);
+  const { live, lays, ret, h } = fun_of(k);
   const brw = brw_of(k);
   const vals = lays.map((l, i) => val_new(l.ks.map(() =>
-    name_local(sc, live[i]?.[1] ?? "k")), l, l.ks.map(() =>
-    brw[i] ? arg_key(k, i) : null)));
-  return [{ ...sc, seg: seg_new(k, ret, vals), def: k }, vals];
-}
-
-function emit_native(sc: Scope, k: Name): string {
-  const name = name_id("spin_", k);
-  memo(FL.units, "spin " + k, (n) => unit_new(n, () => {
-    const [sl, vals] = emit_open(k);
-    const seg = Object.assign(sl.seg, { fid: name, native: true });
-    emit_body(sl, fun_of(k).h!, tld_of(k).T, vals,
-      val_new(seg.ret.ks.map((_, j) => `o[${j}]`), seg.ret));
-    const body = [...seg_text([...seg.ks.flatMap((kd, i) =>
-      arr_q(kd) ? [`Term h${i} = r${i};`] : []), ...seg_take(seg),
-      seg.spin ? "WL_SPIN" : "for (;;) {"],
-      1), ...seg_text(seg.lines, 2), "  break;", "  }", "  return 1;", "}"];
-    const text = body.join("\n");
-    const q = text.length + 1 < SPIN_FAR ? "INLINE"
-      : seg.spin && /\bf32_(?:unbox|rewrap)\(/.test(text) ? "FAR" : "DFAR";
-    const head = `${q} Term ${name}(Env e, THR Term* o${seg.ks.map((kd, i) =>
-      `, ${lay_c(kd)} r${i}` + (arr_q(kd) ? `, u64 q${i}` : "")).join("")})`;
-    FL.unit!.segs.push({ ...seg, head, lines: [head + " {", ...body] });
-  }));
-  return seg_ref(sc, name);
+    name_local(sc, live[i]?.[1] ?? "k")), l, l.ks.map(() => brw[i])));
+  const seg = sc.seg = seg_new(k, ret, vals);
+  const tld = tld_of(k);
+  if (!native) {
+    FL.segs.push(seg);
+    return def_foreign(tld)
+      ? emit_put(sc, null, val_new([ctr_build(sc, k, seg.params)], BOX))
+      : emit_body(sc, h!, tld.T, vals, null);
+  }
+  const name = seg.fid = name_id("spin_", k);
+  seg.native = true;
+  emit_body(sc, h!, tld.T, vals,
+    val_new(ret.ks.map((_, j) => `o[${j}]`), ret));
+  const body = [...seg_text([...seg.ks.flatMap((kd, i) =>
+    arr_q(kd) ? [`Term h${i} = r${i};`] : []), ...seg_take(seg),
+    seg.spin ? "WL_SPIN" : "for (;;) {"],
+    1), ...seg_text(seg.lines, 2), "  break;", "  }", "  return 1;", "}"];
+  const text = body.join("\n");
+  const q = text.length + 1 < SPIN_FAR ? "INLINE"
+    : seg.spin && /\bf32_(?:unbox|rewrap)\(/.test(text) ? "FAR" : "DFAR";
+  const head = `${q} Term ${name}(Env e, THR Term* o${seg.ks.map((kd, i) =>
+    `, ${lay_c(kd)} r${i}` + (arr_q(kd) ? `, u64 q${i}` : "")).join("")})`;
+  FL.segs.push({ ...seg, head, lines: [head + " {", ...body] });
 }
 
 function emit_intr(sc: Scope, k: Name, m: Spine, ty: HTerm | null): Val {
@@ -2304,10 +2328,14 @@ function emit_expr(sc: Scope, tm: HTerm, ty0: HTerm | null,
       }
       const m = term_spine(x);
       if (flat_call(x)) {
+        const r = view(sc, x);
+        if (r && !val_owned(sc.uses.get(r[0])!.val).length) {
+          bind_pop(sc, r[0], null);
+          return r[1];
+        }
         return emit_spin(sc, m);
       }
-      const y = call_eta(x)
-        ?? (m.t.$ !== "Ref" && m.args.length === 0 ? m.h : null);
+      const y = call_eta(x, m);
       if (y !== null) {
         return emit_expr(sc, y, ty, at);
       }
@@ -2315,9 +2343,7 @@ function emit_expr(sc: Scope, tm: HTerm, ty0: HTerm | null,
       if (intr_of(g.k)) {
         return emit_intr(sc, g.k, m, ty);
       }
-      if (m.tld?.$ === "ADT") {
-        return emit_zero(ty);
-      }
+      if (m.tld?.$ === "ADT") break;
       if (!def_foreign(m.tld)) {
         die(`a live call into the law ${Bend.name_key(g.k)}`);
       }
@@ -2329,11 +2355,7 @@ function emit_expr(sc: Scope, tm: HTerm, ty0: HTerm | null,
       return emit_ctr(sc, x, ty, at);
     }
     case "Let": {
-      const o = term_open(x);
-      if (let_live(x)[0]) {
-        emit_let({ ...sc, rest: [o.b, ...sc.rest] }, x);
-      }
-      return emit_expr(sc, o.b, null, at);
+      return emit_expr(sc, emit_let(sc, x, sc.rest), null, at);
     }
     case "Lam":
     case "Mat":
@@ -2342,21 +2364,18 @@ function emit_expr(sc: Scope, tm: HTerm, ty0: HTerm | null,
         ? emit_expr(sc, x.f(DUMMY), ty_all(ty).B(DUMMY), at)
         : emit_clo(sc, x, ty);
     }
-    default: {
-      return emit_zero(ty);
-    }
   }
-}
-
-function emit_zero(ty: HTerm | null): Val {
   const lay = lay_of(ty);
   return val_new(lay.ks.map(() => "0ull"), lay);
 }
 
-function emit_let(sc: Scope, x: Of<"Let">): void {
-  const o = term_open(x);
-  bind_uses(sc, o.ps[0], val_hold(sc, emit_expr(sc, x.v[0], null, null),
-    x.k[0]), [o.b], ty_ann(x.v[0])!);
+function emit_let(sc: Scope, x: Of<"Let">, rest: HTerm[] = []): HTerm {
+  const { ps: [p], b } = term_open(x);
+  if (rest_use([b], p)) {
+    const v = emit_expr({ ...sc, rest: [b, ...rest] }, x.v[0], null, null);
+    bind_uses(sc, p, val_hold(sc, v, x.k[0]), [b], ty_ann(x.v[0])!);
+  }
+  return b;
 }
 
 function emit_body(sc: Scope, tm: HTerm, ty0: HTerm | null, args: Val[],
@@ -2393,10 +2412,9 @@ function emit_body(sc: Scope, tm: HTerm, ty0: HTerm | null, args: Val[],
         || (term_spine(x.v[0]).k !== null && !flat_call(x.v[0]))) {
         return emit_fork(sc, x);
       }
-      const o = term_open(x);
-      emit_let({ ...sc, rest: [o.b] }, x);
-      bind_dead(sc, [o.b]);
-      return emit_body(sc, o.b, null, [], dst);
+      const b = emit_let(sc, x);
+      bind_dead(sc, [b]);
+      return emit_body(sc, b, null, [], dst);
     }
     default: {
       if (args.length > 0) {
@@ -2701,35 +2719,24 @@ function effect_src(k: Name, tld: Bend.Def & { i: string[] }): void {
 // take one). rp pads the host's twelfth slot, freeing rax for the tail call.
 // WL_LOAD is a ladder: clang is O(n^2) on a fallthrough switch.
 
-function c_units(): Unit[] {
-  for (const [k, tld] of [...done_defs().reverse(),
-    ...done_defs(def_foreign)]) {
-    unit_new(k, () => {
-      const [dl, vals] = emit_open(k);
-      FL.unit!.segs.push(dl.seg);
-      if (def_foreign(tld)) {
-        emit_put(dl, null, val_new([ctr_build(dl, k, dl.seg.params)], BOX));
-      } else {
-        emit_body(dl, fun_of(k).h!, tld.T, vals, null);
-      }
-    });
-  }
+function c_units(): void {
+  const defs = [...done_defs().reverse(), ...done_defs(def_foreign)];
   let was;
   do {
     was = FL.facts.size;
-    FL.units.forEach(unit_emit);
-    const us = [...FL.units.values()];
-    const lent = graph_close(new Set(us.flatMap((u) => [...u.lent])),
-      us.flatMap((u) => u.lends.map(([at, r]) => [r, at])));
-    for (const [k] of done_defs()) {
-      brw_of(k).forEach((b, i) => b && !lent.has(arg_key(k, i))
-        && fact_add("own", arg_key(k, i)));
+    FL.segs.length = FL.lends.length = 0;
+    FL.clos.clear();
+    FL.lent.clear();
+    defs.forEach(([k]) => emit_def(k, false));
+    FL.spins.forEach((k) => emit_def(k, true));
+    const lent = graph_close(FL.lent, FL.lends);
+    for (const [k] of defs) {
+      brw_of(k).forEach((at) => at && !lent.has(at) && fact_add("own", at));
     }
   } while (was !== FL.facts.size);
-  return [...FL.units.values()];
 }
 
-function c_header(segs: Seg[], clos: string[]): string {
+function c_header(segs: Seg[]): string {
   const arg = val_new([""], W64);
   const entries = [...segs, seg_new("IO~emit", BOX, [arg]),
     seg_new(CLO_APPLY, BOX, [arg, arg])];
@@ -2746,7 +2753,7 @@ function c_header(segs: Seg[], clos: string[]): string {
   done_defs(def_foreign).forEach(([k]) => cid(k, fun_of(k).lays.length));
   const forky = graph_close(new Set(segs.filter((s) => s.fork)
     .map((s) => s.fid)), [...segs.flatMap((s) => [...s.refs].map((r) =>
-    [r, s.fid])), ...clos.map((c) => [c, seg_fid(CLO_APPLY)])]);
+    [r, s.fid])), ...[...FL.clos].map((c) => [c, seg_fid(CLO_APPLY)])]);
   if (entries.some((s) => s.params.length > WIDE)
     || [...cids.values()].some(([n]) => n > 255)) {
     die("an arity over " + WIDE);
@@ -2789,18 +2796,17 @@ function c_header(segs: Seg[], clos: string[]): string {
 export function compile_book(book: Bend.Book): string {
   FL = file_new(main_pure(book), false);
   file_book(["main", ...RUNTIME_ADTS]);
-  const us = c_units();
-  const all = us.flatMap((u) => u.segs);
-  const clos = us.flatMap((u) => [...u.clos]);
+  c_units();
+  const all = FL.segs;
   const edges = all.flatMap((s) => [...s.refs].map((r) => [s.fid, r]));
   const reach = (from: string[]) => graph_close(new Set(from), edges);
   const live = reach(["main", ...FL.fids].map(seg_fid));
   const wide = [...FL.bangs].some((k) => fun_of(k).live.some(([, , A]) =>
     ty_holds(A, { tags: "ADT Typ Qua Min Eql", not: true })));
-  const dev = reach([...[...FL.bangs].map(seg_fid), ...wide ? clos : []]);
+  const dev = reach([...[...FL.bangs].map(seg_fid), ...wide ? FL.clos : []]);
   const segs = all.filter((s) => !s.native && live.has(s.fid));
   const spins = all.filter((s) => s.native && live.has(s.fid));
-  const tabs = c_header(segs, clos);
+  const tabs = c_header(segs);
   // a spin may call one defined after it
   const img = [`CONSTV u64 STAT_IMG[] = { ${FL.img.join(", ") || 0} };`,
     spins.map((s) => s.head + ";").join("\n"),
@@ -2907,7 +2913,7 @@ function js_expr(sc: Scope, tm: HTerm, ty0: HTerm | null = null): string {
       if (m.k !== null) {
         return js_call(sc, m.k, m.xs);
       }
-      const y = call_eta(x) ?? (m.t.$ !== "Ref" ? m.h : null);
+      const y = call_eta(x, m);
       if (y !== null) {
         return js_expr(sc, y, ty);
       }
@@ -2949,7 +2955,7 @@ function js_expr(sc: Scope, tm: HTerm, ty0: HTerm | null = null): string {
       }
       const arg = name_local(sc, "x");
       const cl = { ...sc, seg: seg_new("", BOX, []) };
-      FL.unit!.segs.push(cl.seg);
+      FL.segs.push(cl.seg);
       const name = name_id("$", seg_name("c"));
       const ps = [...new Set(Bend.pmap_to_array(term_uses(x))
         .filter(([, n]) => n).map(([i]) => FL.names.get(i) ?? PROBES[i].k))];
@@ -3035,9 +3041,9 @@ function js_match(sc: Scope, x: HTerm, ty: HTerm | null, args: string[]): void {
 }
 
 function js_def(k: Name, def: Bend.Def): void {
-  const sc = scope_new();
+  const sc = scope_new(k);
   sc.seg.def = k;
-  FL.unit!.segs.push(sc.seg);
+  FL.segs.push(sc.seg);
   const { live, h } = fun_of(k);
   const loop = loop_of(k);
   const params = loop.length > 0 ? [...Array(Math.max(...loop.map((d) =>
@@ -3093,7 +3099,7 @@ export function js_lib(book: Bend.Book, mod = false): string {
   });
   file_book(outs ?? ["main"]);
   for (const [k, def] of done_defs(fun_runs)) {
-    unit_emit(unit_new(k, () => js_def(k, def)));
+    js_def(k, def);
   }
   const effs = [...FL.effs.values()]
     .map(([m, src]) => `(() => {\n${c_ids(src, m)}\n})();\n\n`).join("");
@@ -3107,8 +3113,7 @@ export function js_lib(book: Bend.Book, mod = false): string {
   }).join("\n")}\n};\n`;
   const jumps = graph_close(new Set([CLO_APPLY]), [...FL.tails]
     .flatMap(([k, ts]) => [...ts].map((t) => [t, k])));
-  const funs = [...FL.units.values()].flatMap((u) =>
-    u.segs.flatMap((f) => f.lines));
+  const funs = FL.segs.flatMap((f) => f.lines);
   const entries = [...FL.entries].map((k) => {
     const [f, g] = [name_id("$", k), name_id("$$", k)];
     const ps = fun_of(k).live.map((_, i) => "a" + i);
@@ -3246,7 +3251,7 @@ using namespace metal;
 #define FAR static __attribute__((noinline))
 
 // The device inlines a spin once per caller, so a long one is a call there.
-// The host lets clang decide, but for a long F32 loop (emit_native).
+// The host lets clang decide, but for a long F32 loop (emit_def).
 #if DEVICE
 #define DFAR       FAR
 #define LOCK(l)
